@@ -44,11 +44,15 @@
 //! bounded client (1.5 s), the inbox is read (`POST /v1/inbox`) with
 //! `wait_seconds=0`, and a
 //! broker that is down, slow or wrong only makes the poller retry quietly
-//! with backoff. Nothing here blocks or ends the harness.
+//! with backoff. Nothing here ends the harness. A `reply` or full `send`
+//! names its message with a ULID before the first try and tries again with
+//! that id for up to 120 s (`SWB_SEND_RETRY_SECONDS`), so a broker restart
+//! neither fails nor repeats it (TIN-5125). That call waits while it
+//! retries. The poller runs on its own thread and is not held up.
 use super::{
     Check, Identity, Lookup, MAX_BODY_BYTES, SendArgs, VERSION, ack_after_reply, call_as,
     call_with, need, predicted_identity, recipient_warning, retryable_failure, send_payload,
-    valid_agent_id, valid_note, valid_part, valid_subject, valid_ulid,
+    send_retrying, valid_agent_id, valid_note, valid_part, valid_subject, valid_ulid,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -918,7 +922,7 @@ fn call_full_tool(lookup: Lookup, name: &str, args: &Value) -> Result<Value, Str
             let body = text("body")?.ok_or("send needs body")?;
             let me = pinned_me(lookup, args)?;
             let payload = send_payload(&me, &send, &body)?;
-            let mut sent = call_as(lookup, &me, "/v1/send", payload)?;
+            let mut sent = send_retrying(lookup, &me, payload)?;
             // A3 (TIN-7577): a send that answers a message acknowledges it,
             // as reply does, unless ack is false.
             if let Some(id) = send.in_reply_to.as_deref().filter(|_| !send.no_ack) {
@@ -1080,7 +1084,7 @@ pub(crate) fn call_tool(
             let body = text("text").ok_or("reply needs text")?;
             let me = pinned_me(lookup, args)?;
             let payload = send_payload(&me, &send, &body)?;
-            let sent = call_as(lookup, &me, "/v1/send", payload)?;
+            let sent = send_retrying(lookup, &me, payload)?;
             let mut out = json!({
                 "sent": sent.get("msg_id"),
                 "thread_id": sent.get("thread_id"),
@@ -1979,12 +1983,59 @@ mod tests {
         let requests = server.join().unwrap();
         assert!(requests[0].starts_with("POST /v1/send HTTP/1.1"));
         assert_eq!(
-            request_json(&requests[0]),
+            named_send(&requests[0]),
             json!({"from": ME, "to": PEER, "ticket": "TIN-4655", "body": "on it",
                    "in_reply_to": MSG, "thread_id": THREAD})
         );
         assert!(requests[1].starts_with("POST /v1/ack HTTP/1.1"));
         assert_eq!(request_json(&requests[1]), json!({"me": ME, "msg_id": MSG}));
+    }
+
+    /// A send request's body less its `msg_id`, after checking that the
+    /// client named the message with a ULID (TIN-5125).
+    fn named_send(request: &str) -> Value {
+        let mut sent = request_json(request);
+        let id = sent
+            .as_object_mut()
+            .and_then(|map| map.remove("msg_id"))
+            .expect("a send names its msg_id");
+        assert!(id.as_str().is_some_and(valid_ulid), "{id}");
+        sent
+    }
+
+    /// TIN-5125: a reply that meets a broker restart tries again with the
+    /// msg_id of its first try, and is sent once.
+    #[test]
+    fn reply_retries_a_restart_with_the_same_msg_id() {
+        let down = r#"{"error":"store unavailable","code":"internal"}"#;
+        let (url, server) = mock(vec![
+            (503, "application/json", down),
+            (
+                200,
+                "application/json",
+                r#"{"msg_id":"01J9ZQ3Y8T6V2W4X5Y6Z7A8B9E","thread_id":"01J9ZQ3Y8T6V2W4X5Y6Z7A8B9D"}"#,
+            ),
+        ]);
+        let lookup = lookup_of(&[
+            ("SWB_BROKER_URL", &url),
+            ("SWB_AGENT_ID", ME),
+            ("SWB_SEND_RETRY_SECONDS", "10"),
+        ]);
+        let out = call_tool(
+            &lookup,
+            ToolSet::Channel,
+            "reply",
+            &json!({"to": PEER, "text": "after the restart", "ack": false}),
+        )
+        .unwrap();
+        assert_eq!(out["to"], PEER);
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            request_json(&requests[0])["msg_id"],
+            request_json(&requests[1])["msg_id"]
+        );
+        assert_eq!(named_send(&requests[1])["body"], "after the restart");
     }
 
     fn tool_call(
@@ -2484,7 +2535,7 @@ mod tests {
         );
         let bodies: Vec<Value> = requests.iter().map(|r| request_json(r)).collect();
         assert_eq!(
-            bodies[0],
+            named_send(&requests[0]),
             json!({"from": HERMES, "to": PEER, "ticket": "TIN-4655", "body": "hi"})
         );
         assert_eq!(

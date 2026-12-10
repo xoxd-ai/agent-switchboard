@@ -13,6 +13,17 @@ registry tag; the approved digest and its publication receipt are in
 
 ## [Unreleased]
 
+### Changed
+
+- `swb send` and the channel's `reply` and `send` tools name each message
+  with a ULID `msg_id` before the first try, and try a failure that may
+  pass again with that same id for up to 120 s (`SWB_SEND_RETRY_SECONDS`,
+  0 to 300). A broker restart or a move to another node, a gap of 60 to
+  91 s in the scratch drills, then neither fails a send nor delivers it
+  twice: the broker
+  answers a repeated `msg_id` with the stored envelope (SWB-R46).
+  TIN-5125, TIN-4655.
+
 ## [0.6.0] - 2026-11-21
 
 Release record SWB-R77. Source `7fe52155` (the #66 merge), image

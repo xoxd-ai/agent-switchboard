@@ -861,13 +861,61 @@ fn retryable_failure(error: &str) -> bool {
         || error.starts_with("failed to lookup address")
 }
 
+/// How long a send keeps trying by default. It covers a broker restart or a
+/// move to another node. Scratch drills of the restore-on-start broker
+/// measured gaps of 60 to 91 s, most of it the off-site restore (TIN-5125).
+const SEND_RETRY_DEFAULT: Duration = Duration::from_secs(120);
+/// The largest `SWB_SEND_RETRY_SECONDS` a session may set.
+const SEND_RETRY_MAX_SECONDS: u64 = 300;
+/// The first pause between tries. It doubles up to [`SEND_RETRY_PAUSE_MAX`].
+const SEND_RETRY_PAUSE: Duration = Duration::from_millis(250);
+const SEND_RETRY_PAUSE_MAX: Duration = Duration::from_secs(5);
+
+/// The retry window of a send: `SWB_SEND_RETRY_SECONDS` when it is a whole
+/// number up to [`SEND_RETRY_MAX_SECONDS`], else [`SEND_RETRY_DEFAULT`].
+/// 0 sends once.
+fn send_retry_window(lookup: Lookup) -> Duration {
+    lookup("SWB_SEND_RETRY_SECONDS")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|s| *s <= SEND_RETRY_MAX_SECONDS)
+        .map_or(SEND_RETRY_DEFAULT, Duration::from_secs)
+}
+
+/// `POST /v1/send` as `me`, safe to repeat. A payload without `msg_id`
+/// gets a new ULID before the first try, so every try names the same
+/// message: a try that the broker committed but whose answer was lost
+/// comes back as the stored envelope (SWB-R46), never as a second message.
+/// A failure that may pass again ([`retryable_failure`]) is tried again,
+/// with a pause that doubles from 0.25 s to 5 s, until the retry window
+/// ends. Each try stays on the 1.5 s bounded client (SWB-R10). Any other
+/// refusal returns at once. TIN-5125: the broker restarts on another node
+/// with a gap of about 60 to 91 s, and a send must not fail or repeat
+/// across it.
+pub(crate) fn send_retrying(lookup: Lookup, me: &str, mut payload: Value) -> Result<Value, String> {
+    if payload.get("msg_id").is_none_or(Value::is_null) {
+        payload["msg_id"] = json!(swb_store::new_ulid());
+    }
+    let window = send_retry_window(lookup);
+    let started = Instant::now();
+    let mut pause = SEND_RETRY_PAUSE;
+    loop {
+        match call_as(lookup, me, "/v1/send", payload.clone()) {
+            Err(e) if retryable_failure(&e) && started.elapsed() + pause < window => {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(SEND_RETRY_PAUSE_MAX);
+            }
+            other => return other,
+        }
+    }
+}
+
 /// `swb send`. With `--in-reply-to` and without `--no-ack` it also
 /// acknowledges the original and reports the result in `acked`, as the
 /// channel `reply` tool does (A3, TIN-7577).
 fn send_cmd(lookup: Lookup, args: &SendArgs, body: &str) -> Result<Value, String> {
     let me = me_from(lookup)?;
     let payload = send_payload(&me, args, body)?;
-    let mut sent = call_as(lookup, &me, "/v1/send", payload)?;
+    let mut sent = send_retrying(lookup, &me, payload)?;
     if let Some(original) = args.in_reply_to.as_deref().filter(|_| !args.no_ack) {
         let acked = ack_after_reply(lookup, &me, original);
         if let Some(map) = sent.as_object_mut() {
@@ -3301,6 +3349,101 @@ mod tests {
             ]
         );
         assert_eq!(server.join().unwrap().len(), 4);
+    }
+
+    const DOWN: &str = r#"{"error":"store unavailable","code":"internal"}"#;
+
+    /// TIN-5125: a send names its message before the first try and tries
+    /// again with the same id while the broker is away.
+    #[test]
+    fn send_names_a_msg_id_and_retries_with_the_same_id() {
+        let (url, server) = mock(vec![
+            (503, "application/json", DOWN),
+            (502, "application/json", DOWN),
+            (200, "application/json", SENT),
+        ]);
+        let lookup = lookup_of(&[
+            ("SWB_BROKER_URL", &url),
+            ("SWB_AGENT_ID", ME),
+            ("SWB_SEND_RETRY_SECONDS", "10"),
+        ]);
+        let args = parse_send_args(&strings(&[PEER, "none"])).unwrap();
+        let sent = send_cmd(&lookup, &args, "through a restart").unwrap();
+        assert_eq!(sent["authority"], "peer");
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 3);
+        let ids: Vec<Value> = requests
+            .iter()
+            .map(|r| request_json(r)["msg_id"].clone())
+            .collect();
+        let first = ids[0].as_str().unwrap();
+        assert!(valid_ulid(first), "{first}");
+        assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
+    }
+
+    /// A caller's `--msg-id` is kept on every try.
+    #[test]
+    fn send_keeps_the_callers_msg_id() {
+        let (url, server) = mock(vec![
+            (503, "application/json", DOWN),
+            (200, "application/json", SENT),
+        ]);
+        let lookup = lookup_of(&[
+            ("SWB_BROKER_URL", &url),
+            ("SWB_AGENT_ID", ME),
+            ("SWB_SEND_RETRY_SECONDS", "10"),
+        ]);
+        let args = parse_send_args(&strings(&[PEER, "none", "--msg-id", ULID])).unwrap();
+        send_cmd(&lookup, &args, "named").unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert_eq!(request_json(request)["msg_id"], ULID);
+        }
+    }
+
+    /// A refusal that would fail again returns at once, and a window of 0
+    /// sends once.
+    #[test]
+    fn send_does_not_retry_a_refusal_or_past_its_window() {
+        let (url, server) = mock(vec![(
+            409,
+            "application/json",
+            r#"{"error":"msg_id conflict","code":"conflict"}"#,
+        )]);
+        let lookup = lookup_of(&[
+            ("SWB_BROKER_URL", &url),
+            ("SWB_AGENT_ID", ME),
+            ("SWB_SEND_RETRY_SECONDS", "10"),
+        ]);
+        let args = parse_send_args(&strings(&[PEER, "none"])).unwrap();
+        assert_eq!(
+            send_cmd(&lookup, &args, "x").unwrap_err(),
+            "broker HTTP 409: msg_id conflict"
+        );
+        assert_eq!(server.join().unwrap().len(), 1);
+
+        let (url, server) = mock(vec![(503, "application/json", DOWN)]);
+        let once = lookup_of(&[
+            ("SWB_BROKER_URL", &url),
+            ("SWB_AGENT_ID", ME),
+            ("SWB_SEND_RETRY_SECONDS", "0"),
+        ]);
+        assert_eq!(
+            send_cmd(&once, &args, "x").unwrap_err(),
+            "broker HTTP 503: store unavailable"
+        );
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn send_retry_window_reads_its_setting() {
+        let window = |v: &str| send_retry_window(&lookup_of(&[("SWB_SEND_RETRY_SECONDS", v)]));
+        assert_eq!(send_retry_window(&lookup_of(&[])), SEND_RETRY_DEFAULT);
+        assert_eq!(window("0"), Duration::ZERO);
+        assert_eq!(window("90"), Duration::from_secs(90));
+        assert_eq!(window("301"), SEND_RETRY_DEFAULT);
+        assert_eq!(window("soon"), SEND_RETRY_DEFAULT);
     }
 
     #[test]

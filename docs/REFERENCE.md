@@ -141,6 +141,7 @@ new kinds. `agy` was added the same way under SWB-R75 (TIN-4655 comment
 | `SWB_SESSION_ID` | `whoami`, `doctor` | none | hooks read `session_id` from stdin instead |
 | `SWB_AGENT_ID` | `inbox`, `send`, `ack`, `heartbeat`, `thread`, `claim`, `release`, `handoff`, `claims --mine`, `doctor`, `channel` | none | `harness:host:pid:session_id`, as `register` returned it; `channel` falls back to the launcher identity |
 | `SWB_CHANNEL_POLL_SECONDS` | `channel` | `5` | inbox poll interval, clamped to 2–60 |
+| `SWB_SEND_RETRY_SECONDS` | `send`, `channel` `reply` and `send` | `120` | how long a send keeps trying a failure that may pass again, with the same `msg_id`. Whole numbers up to 300. `0` sends once. Another value keeps 120 |
 | `SWB_METRICS_URL` | `doctor` | none | `http://host:port` of `SWB_METRICS_LISTEN`; unset skips the `/metrics` check |
 
 ## REST routes
@@ -342,6 +343,14 @@ makes no broker call), `inbox [--after ULID]`,
   breaks and tabs reach the recipient (v0.5.1). `inbox` and `thread`
   print one JSON line, so a body's line breaks appear as `\n` escapes and
   never start a new output line.
+- `send`, and the channel's `reply` and `send` tools, name the message with
+  a new ULID `msg_id` before the first try unless the caller gives one.
+  A failure that may pass again, such as no answer, a 5xx or a 401 while
+  a register rotates the token, is tried again with that same `msg_id`
+  for up to `SWB_SEND_RETRY_SECONDS` (120 s). The pause doubles from 0.25 s
+  to 5 s. A try the broker committed but whose answer was lost comes back
+  as the stored envelope (SWB-R46), so the recipient gets one message.
+  Any other refusal returns at once.
 - Hooks save the end token on every successful register, under
   `$SWB_STATE_DIR/sessions/`; SessionEnd spends it and deletes the file.
   The CLI never prints the token: `whoami --register` prints

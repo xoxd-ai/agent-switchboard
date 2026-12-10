@@ -371,6 +371,13 @@ pub fn valid_harness(harness: &str) -> bool {
     HARNESS_KINDS.contains(&harness)
 }
 
+/// A new ULID, the id the store gives a send that names none. Clients use
+/// it to name a send before the first try, so a retry of that send is an
+/// exact replay (SWB-R46) and never a second message (TIN-5125).
+pub fn new_ulid() -> String {
+    Ulid::new().to_string()
+}
+
 fn valid_part(p: &str) -> bool {
     !p.is_empty()
         && p.chars()
