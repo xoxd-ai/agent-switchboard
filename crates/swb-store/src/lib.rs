@@ -43,12 +43,14 @@ use std::time::{Duration, Instant};
 use ulid::Ulid;
 
 mod claims;
+mod opmetrics;
 mod ratelimit;
 pub use claims::{
     CLAIM_LEASE_DEFAULT_HOURS, CLAIM_LEASE_MAX_HOURS, CLAIMS_DEFAULT_LIMIT, CLAIMS_MAX_LIMIT,
     ClaimsQuery, NOTE_MAX_BYTES, SUBJECT_MAX_BYTES, THREAD_DEFAULT_LIMIT, THREAD_MAX_LIMIT,
     effective_claim_lease_seconds, valid_note, valid_subject,
 };
+pub use opmetrics::{LATENCY_BUCKETS, OPERATIONS, OUTCOMES};
 pub use ratelimit::{SEND_BURST_DEFAULT, SEND_REFILL_PER_MINUTE_DEFAULT, SendLimit};
 
 pub const RETENTION_ACKED_DAYS: u32 = 7;
@@ -301,6 +303,7 @@ pub struct Store(
     Arc<dyn Clock>,
     Mutex<ratelimit::Limiter>,
     Mutex<GraceHolds>,
+    Mutex<opmetrics::OpMetrics>,
 );
 /// What [`Store::register_outcome`] answered.
 #[derive(Debug)]
@@ -513,6 +516,33 @@ pub(crate) fn touch(db: &Connection, me: &str, now: i64) -> StoreResult<usize> {
     )
     .map_err(sql_err)
 }
+/// How stale an inbox poll lets its own lease get before it writes it again
+/// (TIN-9228). [`touch`] writes `last_seen` on every call, and an inbox
+/// poll used to do the same: every empty poll was a write transaction, so a
+/// WAL commit with a full fsync (`synchronous=FULL`) under the one store
+/// lock. With dozens of channels polling every 5 s on a loaded host, those
+/// commits queued a send behind them past its 1.5 s client deadline. A
+/// poll now renews the lease only when it is this old, so an empty poll in
+/// between changes no row and its commit writes nothing. It is well inside
+/// the 900 s live window and the 6 h idle unbind.
+pub const POLL_TOUCH_SECONDS: i64 = 30;
+/// [`touch`] for an inbox poll: the same unbind of a lapsed binding, then a
+/// lease renewal only when `ended` is set, the lease is
+/// [`POLL_TOUCH_SECONDS`] old, or the clock stepped back past it.
+fn touch_poll(db: &Connection, me: &str, now: i64) -> StoreResult<()> {
+    db.execute(
+        "UPDATE sessions SET bound=0 WHERE agent_id=?1 AND bound=1 AND (ended=1 OR last_seen<?2)",
+        params![me, now - IDLE_MAX_AGE_SECONDS],
+    )
+    .map_err(sql_err)?;
+    db.execute(
+        "UPDATE sessions SET last_seen=?2, ended=0 WHERE agent_id=?1
+         AND (ended<>0 OR last_seen<=?2-?3 OR last_seen>?2)",
+        params![me, now, POLL_TOUCH_SECONDS],
+    )
+    .map_err(sql_err)?;
+    Ok(())
+}
 fn unauthorized(message: &str) -> StoreError {
     StoreError::new(ErrorKind::Unauthorized, message)
 }
@@ -649,6 +679,9 @@ impl Store {
     pub fn prune(&self) -> StoreResult<()> {
         let db = self.db()?;
         let now = self.now();
+        // The inbox expires only its own mailbox (TIN-9228). This expires
+        // every other message whose TTL has passed.
+        db.execute("UPDATE messages SET state='expired' WHERE state IN ('queued','notified','fetched') AND expires_at<=?1", [now]).map_err(sql_err)?;
         db.execute("DELETE FROM messages WHERE (state='acked' AND acked_at<=?1-604800) OR (state!='acked' AND created_at<=?1-2592000)", [now]).map_err(sql_err)?;
         claims::prune(&db, now)?;
         Ok(())
@@ -925,6 +958,7 @@ impl Store {
             clock,
             Mutex::new(ratelimit::Limiter::default()),
             Mutex::new(GraceHolds::new()),
+            Mutex::new(opmetrics::OpMetrics::default()),
         ))
     }
     fn keyed_mac(db: &Connection, key_name: &str) -> StoreResult<Hmac<Sha256>> {
@@ -1867,13 +1901,21 @@ impl Store {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_err)?;
-        tx.execute("UPDATE messages SET state='expired' WHERE state!='acked' AND state!='expired' AND expires_at<=?1",[now]).map_err(sql_err)?;
         let by_key = self.gate(&tx, me, session_token, now)?;
         let target = if by_key {
             delivery_key(me)
         } else {
             me.to_owned()
         };
+        // TIN-9228: expire this mailbox only, through its index. The sweep
+        // used to scan every retained message on every poll, under the one
+        // store lock. `prune` expires the rest on its interval.
+        let sweep = if by_key {
+            "UPDATE messages SET state='expired' WHERE recipient_key=?2 AND state IN ('queued','notified','fetched') AND expires_at<=?1"
+        } else {
+            "UPDATE messages SET state='expired' WHERE recipient=?2 AND state IN ('queued','notified','fetched') AND expires_at<=?1"
+        };
+        tx.execute(sweep, params![now, target]).map_err(sql_err)?;
         let floor: Option<i64> = match after {
             None => None,
             Some(id) => {
@@ -1915,7 +1957,7 @@ impl Store {
         for (id, _) in &messages {
             tx.execute("UPDATE messages SET state='fetched',delivery_count=delivery_count+1 WHERE msg_id=?1",[id]).map_err(sql_err)?;
         }
-        touch(&tx, me, now)?;
+        touch_poll(&tx, me, now)?;
         let values = messages
             .into_iter()
             .map(|(id, body)| {
@@ -2063,7 +2105,50 @@ impl Store {
             limiter.limit.refill_per_minute,
             limiter.buckets_held()
         ));
+        drop(limiter);
+        // TIN-9221: operation series. The lock order is the store, the
+        // limiter, then these, and nothing takes them in another order.
+        self.ops()?.render(&mut text);
         Ok(text)
+    }
+    fn ops(&self) -> StoreResult<MutexGuard<'_, opmetrics::OpMetrics>> {
+        self.4
+            .lock()
+            .map_err(|_| StoreError::new(ErrorKind::Internal, "metrics lock poisoned"))
+    }
+    /// Count one operation by name and outcome: `ok` or an error code
+    /// (TIN-9221). A name or outcome outside [`OPERATIONS`] and
+    /// [`OUTCOMES`] is dropped, so no caller text becomes a label.
+    pub fn observe_operation(&self, op: &str, outcome: &str) {
+        if let Ok(mut ops) = self.ops() {
+            ops.outcome(op, outcome);
+        }
+    }
+    /// Record how long one store call took, its lock wait included, in
+    /// `swb_store_operation_seconds{op}` (TIN-9221).
+    pub fn observe_store_latency(&self, op: &str, seconds: f64) {
+        if let Ok(mut ops) = self.ops() {
+            ops.latency(op, seconds);
+        }
+    }
+    /// Count one accepted send: a new message, or a replay of a stored
+    /// `msg_id` (SWB-R46).
+    pub fn observe_send(&self, created: bool) {
+        if let Ok(mut ops) = self.ops() {
+            ops.send(created);
+        }
+    }
+    /// Count the messages one inbox read returned.
+    pub fn observe_deliveries(&self, messages: u64) {
+        if let Ok(mut ops) = self.ops() {
+            ops.delivered(messages);
+        }
+    }
+    /// Count one successful acknowledgement.
+    pub fn observe_ack(&self) {
+        if let Ok(mut ops) = self.ops() {
+            ops.acked();
+        }
     }
 }
 #[cfg(test)]
@@ -4340,6 +4425,248 @@ mod tests {
         assert_eq!(active["peers"][0]["state"], "live");
         assert_eq!(active["peers"][1]["agent_id"], other);
         assert_eq!(active["peers"][1]["state"], "gone");
+    }
+
+    /// The rows an inbox poll changed, read from SQLite's own counter.
+    fn changes(s: &Store) -> u64 {
+        s.0.lock().unwrap().total_changes()
+    }
+
+    fn file_store(tag: &str, clock: Arc<dyn Clock>) -> (Store, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!("swb-{tag}-{}.sqlite3", Ulid::new()));
+        (Store::open_with_clock(&path, clock).unwrap(), path)
+    }
+
+    fn remove_store(path: &std::path::Path) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    /// TIN-9228: an empty inbox poll changes no row, so its commit writes
+    /// nothing to the WAL and needs no fsync, until its lease is
+    /// [`POLL_TOUCH_SECONDS`] old. Every poll used to renew `last_seen`.
+    #[test]
+    fn an_empty_poll_writes_nothing_until_its_lease_is_old() {
+        let clock = Arc::new(ManualClock::new(T0));
+        let (s, path) = file_store("poll-writes", clock.clone());
+        let me = reg(&s, "claude", "sting", 7, "s-poll", "boot-1")["agent_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        s.inbox(&me, 20).unwrap();
+        let wal = format!("{}-wal", path.display());
+        let before = (changes(&s), std::fs::metadata(&wal).unwrap().len());
+        for step in 0..(POLL_TOUCH_SECONDS as u32 - 1) {
+            if step > 0 {
+                clock.advance(1);
+            }
+            for _ in 0..4 {
+                assert!(
+                    s.inbox(&me, 20).unwrap()["messages"]
+                        .as_array()
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
+        assert_eq!(
+            (changes(&s), std::fs::metadata(&wal).unwrap().len()),
+            before,
+            "an empty poll inside the lease step wrote to the store"
+        );
+        // The loop ended at T0 + 28. At T0 + 30 the lease is old.
+        clock.advance(2);
+        s.inbox(&me, 20).unwrap();
+        assert_eq!(changes(&s), before.0 + 1, "the old lease is renewed once");
+        drop(s);
+        remove_store(&path);
+    }
+
+    /// The coarser poll lease keeps every liveness answer: a session that
+    /// only polls stays live, an ended one that polls is revived at once,
+    /// and a clock stepped back is followed.
+    #[test]
+    fn a_polling_session_stays_live_and_an_ended_one_revives() {
+        let (s, clock) = clocked();
+        let me = reg(&s, "pi", "sting", 2, "s-live", "boot-1")["agent_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let seen = |s: &Store| -> (i64, i64) {
+            s.0.lock()
+                .unwrap()
+                .query_row(
+                    "SELECT last_seen, ended FROM sessions WHERE agent_id=?1",
+                    [&me],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap()
+        };
+        for _ in 0..100 {
+            clock.advance(29);
+            s.inbox(&me, 1).unwrap();
+            assert!(clock.now() - seen(&s).0 < POLL_TOUCH_SECONDS);
+        }
+        s.0.lock()
+            .unwrap()
+            .execute("UPDATE sessions SET ended=1 WHERE agent_id=?1", [&me])
+            .unwrap();
+        s.inbox(&me, 1).unwrap();
+        assert_eq!(seen(&s), (clock.now(), 0));
+        let now = clock.step_wall_back(120);
+        s.inbox(&me, 1).unwrap();
+        assert_eq!(seen(&s).0, now);
+    }
+
+    /// A poll expires its own mailbox and leaves the others to `prune`,
+    /// which expires every message whose TTL has passed (TIN-9228).
+    #[test]
+    fn a_poll_expires_its_own_mailbox_and_prune_expires_the_rest() {
+        let (s, clock) = clocked();
+        let a = "pi:sting:2:a";
+        let b = "pi:sting:3:b";
+        for to in [a, b] {
+            s.send(&json!({"from":"claude:honey:1:x","to":to,"ticket":"none","body":"hi","ttl_hours":1}))
+                .unwrap();
+        }
+        clock.advance(3601);
+        assert!(
+            s.inbox(a, 10).unwrap()["messages"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let state = |s: &Store, to: &str| -> String {
+            s.0.lock()
+                .unwrap()
+                .query_row("SELECT state FROM messages WHERE recipient=?1", [to], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(state(&s, a), "expired");
+        assert_eq!(state(&s, b), "queued");
+        assert!(s.metrics().unwrap().contains("swb_mailbox_unacked 0\n"));
+        s.prune().unwrap();
+        assert_eq!(state(&s, b), "expired");
+    }
+
+    /// TIN-9228, bound case: a session bound to its delivery key polls with
+    /// its token and changes no row inside the lease step. Its poll expires
+    /// mail addressed to an earlier pid of the same key, the mail it reads.
+    #[test]
+    fn a_bound_poll_writes_nothing_and_expires_its_key_mailbox() {
+        let (s, clock) = clocked();
+        let first = bind(&s, "hermes", "sting", 100, "svc", None).unwrap();
+        let old = first["agent_id"].as_str().unwrap().to_owned();
+        let second = bind(&s, "hermes", "sting", 200, "svc", Some(&token_of(&first))).unwrap();
+        let me = second["agent_id"].as_str().unwrap().to_owned();
+        let token = token_of(&second);
+        s.send(
+            &json!({"from":"claude:honey:1:a","to":old,"ticket":"none","body":"hi","ttl_hours":1}),
+        )
+        .unwrap();
+        clock.advance(3601);
+        s.inbox_as(&me, 10, Some(&token)).unwrap();
+        let state: String =
+            s.0.lock()
+                .unwrap()
+                .query_row(
+                    "SELECT state FROM messages WHERE recipient=?1",
+                    [&old],
+                    |r| r.get(0),
+                )
+                .unwrap();
+        assert_eq!(state, "expired");
+        let before = changes(&s);
+        for _ in 0..(POLL_TOUCH_SECONDS - 1) {
+            clock.advance(1);
+            assert!(
+                s.inbox_as(&me, 10, Some(&token)).unwrap()["messages"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert_eq!(changes(&s), before, "a bound empty poll wrote to the store");
+    }
+
+    /// TIN-9228 load test: many sessions poll their empty inboxes in a tight
+    /// loop on a file-backed store while one session sends 8 KiB replies.
+    /// Every send must finish inside the client's 1.5 s deadline. Before the
+    /// fix each empty poll was a full-fsync commit under the store lock, and
+    /// on a loaded host the sends queued behind them. It is ignored by
+    /// default because it measures the host: run it with `just load-test`.
+    #[test]
+    #[ignore = "load test: just load-test"]
+    fn load_sends_finish_inside_the_client_deadline_while_many_sessions_poll() {
+        let pollers: usize = std::env::var("SWB_LOAD_POLLERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(48);
+        let sends: usize = std::env::var("SWB_LOAD_SENDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100);
+        let (s, path) = file_store("load", Arc::new(SystemClock));
+        let s = Arc::new(s);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ids: Vec<String> = (0..pollers)
+            .map(|n| {
+                reg(
+                    &s,
+                    "claude",
+                    "sting",
+                    1000 + n as u32,
+                    &format!("load-{n}"),
+                    "boot-1",
+                )["agent_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        let threads: Vec<_> = ids
+            .into_iter()
+            .map(|me| {
+                let (s, stop) = (Arc::clone(&s), Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    let mut polls = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        s.inbox(&me, 20).unwrap();
+                        polls += 1;
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    polls
+                })
+            })
+            .collect();
+        let body = "x".repeat(8 * 1024);
+        let mut took = Vec::with_capacity(sends);
+        for n in 0..sends {
+            // One sender per send keeps every send inside its rate limit.
+            let from = format!("claude:sting:{}:sender", n + 1);
+            let started = Instant::now();
+            s.send(&json!({"from":from,"to":"pi:honey:9:reader","ticket":"none","body":body}))
+                .unwrap();
+            took.push(started.elapsed());
+        }
+        stop.store(true, Ordering::Relaxed);
+        let polls: u64 = threads.into_iter().map(|t| t.join().unwrap()).sum();
+        took.sort();
+        let p99 = took[(took.len() * 99 / 100).min(took.len() - 1)];
+        let max = *took.last().unwrap();
+        eprintln!(
+            "load: {pollers} pollers, {polls} polls, {sends} sends of 8 KiB, p50 {:?}, p99 {p99:?}, max {max:?}",
+            took[took.len() / 2]
+        );
+        drop(s);
+        remove_store(&path);
+        assert!(
+            max < Duration::from_millis(1500),
+            "a send took {max:?}, past the 1.5 s client deadline"
+        );
     }
 
     #[test]

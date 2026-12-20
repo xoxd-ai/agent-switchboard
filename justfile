@@ -20,6 +20,14 @@ check:
     @echo "check: local, non-qualifying (ci-ok on merge_group qualifies)" >&2
     {{clean_bazel_env}} bazelisk test --lockfile_mode=error --remote_local_fallback=false //:check
 
+# TIN-9228 load test: many sessions poll empty inboxes on a file-backed
+# store while 8 KiB sends run, and every send must finish inside the
+# client's 1.5 s deadline. It measures the host, so //:check skips it. Run
+# it on sting or honey; `pollers` and `sends` size the load.
+load-test pollers="48" sends="100":
+    @echo "load-test: local, non-qualifying" >&2
+    {{clean_bazel_env}} bazelisk test --lockfile_mode=error --remote_local_fallback=false --test_output=all --test_env=SWB_LOAD_POLLERS={{pollers}} --test_env=SWB_LOAD_SENDS={{sends}} --test_arg=--ignored --test_arg=--nocapture --test_arg=--exact --test_arg=tests::load_sends_finish_inside_the_client_deadline_while_many_sessions_poll //crates/swb-store:swb_store_test
+
 # Build the application and package targets CI builds.
 build:
     @echo "build: local, non-qualifying (ci-ok on merge_group qualifies)" >&2

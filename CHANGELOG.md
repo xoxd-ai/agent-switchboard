@@ -13,6 +13,37 @@ registry tag; the approved digest and its publication receipt are in
 
 ## [Unreleased]
 
+### Fixed
+
+- **Sends no longer queue behind empty inbox polls** (TIN-9228). Every
+  inbox poll wrote the session's `last_seen` and swept every retained
+  message for expiry, under the one store lock. Each empty poll was a
+  write commit with a full fsync, so on a loaded host a send waited behind
+  many of them and missed the client's 1.5 second deadline. A poll now
+  renews its own lease only once it is 30 seconds old, and expires only
+  its own mailbox through its index. `prune` expires the rest on its
+  interval. An empty poll in between changes no row and writes nothing.
+- **A connect that times out is the deadline** (TIN-9228). The client
+  bounds a request at 1.5 seconds twice: on the socket and around the
+  worker. When the socket noticed first, the error read "connection timed
+  out", which no retry rule named, so a send or a bound register failed
+  without its retry. Both now report `broker deadline exceeded`.
+- **An ack is retried like a send** (TIN-9228). `swb ack`, the channel
+  `ack` tool and the ack after a reply now try a failure that may pass
+  again, a missed deadline included, inside `SWB_SEND_RETRY_SECONDS`. An
+  ack is safe to repeat, since acknowledging an acked message answers
+  `acked` again.
+
+### Added
+
+- **Operation metrics** (TIN-9221): `swb_operations_total{op,outcome}`,
+  `swb_sends_total{result}`, `swb_deliveries_total`, `swb_acks_total` and
+  the `swb_store_operation_seconds{op}` histogram. No label carries an
+  agent id, a ticket, a msg_id or message text. The scrape for a
+  self-hosted broker is in the reference.
+- `just load-test` runs the TIN-9228 load test: many sessions poll while
+  8 KiB sends must finish inside the client deadline.
+
 ## [0.7.0] - 2026-12-15
 
 Release record SWB-R79, ruled in TIN-4655 comment `2dab01e9`. The source

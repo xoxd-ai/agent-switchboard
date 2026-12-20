@@ -50,9 +50,9 @@
 //! neither fails nor repeats it (TIN-5125). That call waits while it
 //! retries. The poller runs on its own thread and is not held up.
 use super::{
-    Check, Identity, Lookup, MAX_BODY_BYTES, SendArgs, VERSION, ack_after_reply, call_as,
-    call_with, need, predicted_identity, recipient_warning, retryable_failure, send_payload,
-    send_retrying, valid_agent_id, valid_note, valid_part, valid_subject, valid_ulid,
+    Check, Identity, Lookup, MAX_BODY_BYTES, SendArgs, VERSION, ack_after_reply, ack_retrying,
+    call_as, call_with, need, predicted_identity, recipient_warning, retryable_failure,
+    send_payload, send_retrying, valid_agent_id, valid_note, valid_part, valid_subject, valid_ulid,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1108,7 +1108,7 @@ pub(crate) fn call_tool(
                 .filter(|id| valid_ulid(id))
                 .ok_or("ack needs msg_id (ULID)")?;
             let me = pinned_me(lookup, args)?;
-            call_as(lookup, &me, "/v1/ack", json!({"me": me, "msg_id": id}))
+            ack_retrying(lookup, &me, &id)
         }
         "inbox" => {
             let after = match opt_str(args, "after")? {
@@ -1671,6 +1671,16 @@ mod tests {
         lookup_of(&[("SWB_BROKER_URL", url), ("SWB_AGENT_ID", ME)])
     }
 
+    /// [`me_at`] with the retry window at 0, so a failure that may pass
+    /// again is reported after one try, as the tests of failed acks need.
+    fn me_at_once(url: &str) -> impl Fn(&str) -> Option<String> + use<> {
+        lookup_of(&[
+            ("SWB_BROKER_URL", url),
+            ("SWB_AGENT_ID", ME),
+            ("SWB_SEND_RETRY_SECONDS", "0"),
+        ])
+    }
+
     /// A1 (TIN-7577): a ninth message behind a full page of emitted,
     /// unacknowledged messages is still emitted.
     #[test]
@@ -2065,14 +2075,14 @@ mod tests {
         // The ack answers 503.
         let (url, server) = mock(vec![(503, json, down)]);
         let failed = Mutex::new(Vec::new());
-        let answer = tool_call(&me_at(&url), &failed, "ack", json!({"msg_id": MSG}));
+        let answer = tool_call(&me_at_once(&url), &failed, "ack", json!({"msg_id": MSG}));
         assert_eq!(answer["result"]["isError"], true);
         assert_eq!(*failed.lock().unwrap(), vec![MSG.to_owned()]);
         server.join().unwrap();
         // The reply is sent, and its ack answers 503.
         let (url, server) = mock(vec![(200, json, sent), (503, json, down)]);
         let failed = Mutex::new(Vec::new());
-        let answer = tool_call(&me_at(&url), &failed, "reply", reply.clone());
+        let answer = tool_call(&me_at_once(&url), &failed, "reply", reply.clone());
         assert_eq!(answer["result"]["isError"], false);
         assert_eq!(*failed.lock().unwrap(), vec![MSG.to_owned()]);
         server.join().unwrap();
@@ -2084,7 +2094,7 @@ mod tests {
             (200, json, sent),
             (404, json, unavailable),
         ]);
-        let lookup = me_at(&url);
+        let lookup = me_at_once(&url);
         let failed = Mutex::new(Vec::new());
         let answer = tool_call(&lookup, &failed, "ack", json!({"msg_id": MSG}));
         assert_eq!(answer["result"]["isError"], true);
@@ -2103,7 +2113,7 @@ mod tests {
             (200, json, sent),
             (200, json, acked),
         ]);
-        let lookup = me_at(&url);
+        let lookup = me_at_once(&url);
         let failed = Mutex::new(Vec::new());
         tool_call(&lookup, &failed, "ack", json!({"msg_id": MSG}));
         let quiet = json!({"to": PEER, "text": "noted", "in_reply_to": MSG, "ack": false});
@@ -2121,7 +2131,7 @@ mod tests {
             tools: ToolSet::Full,
             push: false,
         };
-        handle_with(&me_at(&url), full, &message, &ready, &failed).unwrap();
+        handle_with(&me_at_once(&url), full, &message, &ready, &failed).unwrap();
         assert!(failed.lock().unwrap().is_empty());
         server.join().unwrap();
         // Once forgotten, the message is emitted on the next read, once.
@@ -2133,7 +2143,10 @@ mod tests {
         for expected in [1usize, 0] {
             let (url, server) = mock(inbox_reply(body));
             assert_eq!(
-                poll_once(&me_at(&url), &mut seen).unwrap().events.len(),
+                poll_once(&me_at_once(&url), &mut seen)
+                    .unwrap()
+                    .events
+                    .len(),
                 expected
             );
             server.join().unwrap();
@@ -2152,7 +2165,7 @@ mod tests {
         let failed = Mutex::new(Vec::new());
         let mut seen = Seen::default();
         assert!(seen.insert(MSG));
-        tool_call(&me_at(&url), &failed, "ack", json!({"msg_id": MSG}));
+        tool_call(&me_at_once(&url), &failed, "ack", json!({"msg_id": MSG}));
         server.join().unwrap();
         assert!(has_failed(&failed));
         let stop = AtomicBool::new(false);
@@ -2163,7 +2176,7 @@ mod tests {
         assert!(!has_failed(&failed));
         let body = r#"{"messages":[{"msg_id":"01J9ZQ3Y8T6V2W4X5Y6Z7A8B9C","from":"codex:host-b:42:t-1","ticket":"none","body":"hello"}]}"#;
         let (url, server) = mock(inbox_reply(body));
-        let poll = poll_once(&me_at(&url), &mut seen).unwrap();
+        let poll = poll_once(&me_at_once(&url), &mut seen).unwrap();
         assert_eq!(poll.events.len(), 1);
         assert_eq!(poll.events[0]["params"]["meta"]["msg_id"], MSG);
         server.join().unwrap();

@@ -149,6 +149,37 @@ fn call_with(
     })
 }
 
+/// A socket error as the caller sees it. A connect, write or read that
+/// ran out of time is [`DEADLINE`], the same error the outer bound gives,
+/// so the retry rules see one deadline whichever side noticed it first
+/// (TIN-9228). `connect_timeout` used to report "connection timed out",
+/// which no retry rule named, so a send or a bound register whose connect
+/// lost that race on a loaded host failed without its retry.
+fn socket_error(e: std::io::Error) -> String {
+    if matches!(
+        e.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    ) {
+        DEADLINE.into()
+    } else {
+        e.to_string()
+    }
+}
+
+/// The time left before `deadline`, or [`DEADLINE`] when none is left.
+/// `connect_timeout` and the socket timeouts refuse a zero duration with
+/// "cannot set a 0 duration timeout", which no retry rule names, so a
+/// request whose address lookup used up the deadline must report the
+/// deadline instead (TIN-9228).
+fn time_left(deadline: Instant) -> Result<Duration, String> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        Err(DEADLINE.into())
+    } else {
+        Ok(left)
+    }
+}
+
 /// One bounded HTTP/1.1 exchange; returns the status and the raw body.
 fn blocking_raw(
     host: &str,
@@ -164,13 +195,12 @@ fn blocking_raw(
         .next()
         .ok_or("broker has no address")?;
     let mut socket =
-        TcpStream::connect_timeout(&address, deadline.saturating_duration_since(Instant::now()))
-            .map_err(|e| e.to_string())?;
+        TcpStream::connect_timeout(&address, time_left(deadline)?).map_err(socket_error)?;
     let body = data.map_or_else(String::new, Value::to_string);
     socket
-        .set_write_timeout(Some(deadline.saturating_duration_since(Instant::now())))
+        .set_write_timeout(Some(time_left(deadline)?))
         .map_err(|e| e.to_string())?;
-    write!(socket, "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).map_err(|e| e.to_string())?;
+    write!(socket, "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).map_err(socket_error)?;
     let mut bytes = Vec::new();
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -834,7 +864,7 @@ fn read_body(input: impl Read) -> Result<String, String> {
 /// failed ack is reported, never raised. The channel `reply` tool, its full
 /// `send` and `swb send --in-reply-to` all use it (A3, TIN-7577).
 fn ack_after_reply(lookup: Lookup, me: &str, msg_id: &str) -> Value {
-    match call_as(lookup, me, "/v1/ack", json!({"me": me, "msg_id": msg_id})) {
+    match ack_retrying(lookup, me, msg_id) {
         Ok(_) => json!(msg_id),
         Err(e) => json!(format!("not acknowledged: {e}")),
     }
@@ -895,11 +925,22 @@ pub(crate) fn send_retrying(lookup: Lookup, me: &str, mut payload: Value) -> Res
     if payload.get("msg_id").is_none_or(Value::is_null) {
         payload["msg_id"] = json!(swb_store::new_ulid());
     }
+    retrying(lookup, || call_as(lookup, me, "/v1/send", payload.clone()))
+}
+
+/// Run `call` until it passes, fails in a way that would fail again, or the
+/// retry window of [`send_retry_window`] ends. The pause between tries
+/// doubles from 0.25 s to 5 s. Only a call that is safe to repeat may come
+/// here: a send that names its `msg_id`, or an ack.
+fn retrying(
+    lookup: Lookup,
+    mut call: impl FnMut() -> Result<Value, String>,
+) -> Result<Value, String> {
     let window = send_retry_window(lookup);
     let started = Instant::now();
     let mut pause = SEND_RETRY_PAUSE;
     loop {
-        match call_as(lookup, me, "/v1/send", payload.clone()) {
+        match call() {
             Err(e) if retryable_failure(&e) && started.elapsed() + pause < window => {
                 std::thread::sleep(pause);
                 pause = (pause * 2).min(SEND_RETRY_PAUSE_MAX);
@@ -907,6 +948,15 @@ pub(crate) fn send_retrying(lookup: Lookup, me: &str, mut payload: Value) -> Res
             other => return other,
         }
     }
+}
+
+/// `POST /v1/ack` as `me`, tried again like a send (TIN-9228). An ack is
+/// safe to repeat: acknowledging a message that is already acked answers
+/// `acked` again and changes nothing. An ack whose answer missed the 1.5 s
+/// deadline may have committed, and the next try reports it.
+pub(crate) fn ack_retrying(lookup: Lookup, me: &str, msg_id: &str) -> Result<Value, String> {
+    let payload = json!({"me": me, "msg_id": msg_id});
+    retrying(lookup, || call_as(lookup, me, "/v1/ack", payload.clone()))
 }
 
 /// `swb send`. With `--in-reply-to` and without `--no-ack` it also
@@ -977,7 +1027,7 @@ fn ack_cmd(lookup: Lookup, msg_id: &str) -> Result<Value, String> {
     if !valid_ulid(msg_id) {
         return Err("invalid msg_id (ULID)".into());
     }
-    call_as(lookup, &me, "/v1/ack", json!({"me":me,"msg_id":msg_id}))
+    ack_retrying(lookup, &me, msg_id)
 }
 
 /// Options for `swb peers`.
@@ -3415,7 +3465,11 @@ mod tests {
                 r#"{"error":"store unavailable","code":"internal"}"#,
             ),
         ]);
-        let lookup = lookup_of(&[("SWB_BROKER_URL", &url), ("SWB_AGENT_ID", ME)]);
+        let lookup = lookup_of(&[
+            ("SWB_BROKER_URL", &url),
+            ("SWB_AGENT_ID", ME),
+            ("SWB_SEND_RETRY_SECONDS", "0"),
+        ]);
         let args = parse_send_args(&strings(&[PEER, "none", "--in-reply-to", ULID])).unwrap();
         let sent = send_cmd(&lookup, &args, "late").unwrap();
         assert_eq!(
@@ -4039,6 +4093,93 @@ mod tests {
         assert_eq!(request_json(&requests[0]), request_json(&requests[1]));
         assert_eq!(request_json(&requests[1])["session_token"], session_token());
         let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// TIN-9228: a socket that times out reports the deadline, so a send,
+    /// an ack and a bound register retry it like the outer bound's.
+    #[test]
+    fn a_socket_timeout_is_the_deadline_and_may_pass_again() {
+        use std::io::{Error, ErrorKind};
+        for kind in [ErrorKind::TimedOut, ErrorKind::WouldBlock] {
+            let error = socket_error(Error::new(kind, "connection timed out"));
+            assert_eq!(error, DEADLINE);
+            assert!(retryable_failure(&error));
+        }
+        assert_eq!(
+            socket_error(Error::new(ErrorKind::InvalidInput, "bad")),
+            "bad"
+        );
+    }
+
+    /// TIN-9228: a deadline used up before the connect or the write is the
+    /// deadline, not the socket's refusal of a zero timeout.
+    #[test]
+    fn no_time_left_is_the_deadline() {
+        let gone = Instant::now() - Duration::from_millis(1);
+        let error = time_left(gone).unwrap_err();
+        assert_eq!(error, DEADLINE);
+        assert!(retryable_failure(&error));
+        assert!(time_left(Instant::now() + Duration::from_secs(1)).is_ok());
+    }
+
+    /// TIN-9228: an 8 KiB send whose answer misses the 1.5 s deadline is
+    /// tried again with the same msg_id and body, so a broker that committed
+    /// the first try answers with the stored envelope and the recipient
+    /// gets one copy.
+    #[test]
+    fn a_send_that_misses_its_deadline_is_retried_with_the_same_msg_id() {
+        let (url, server) = stalling_broker(vec![
+            None,
+            Some(r#"{"msg_id":"01J9ZQ3Y8T6V2W4X5Y6Z7A8B9C","authority":"peer"}"#),
+        ]);
+        let lookup = lookup_of(&[
+            ("SWB_BROKER_URL", &url),
+            ("SWB_AGENT_ID", ME),
+            ("SWB_SEND_RETRY_SECONDS", "10"),
+        ]);
+        let args = parse_send_args(&strings(&[PEER, "none"])).unwrap();
+        let body = "r".repeat(8 * 1024);
+        let sent = send_cmd(&lookup, &args, &body).unwrap();
+        assert_eq!(sent["msg_id"], "01J9ZQ3Y8T6V2W4X5Y6Z7A8B9C");
+        let (requests, extra) = server.join().unwrap();
+        assert!(!extra, "a send that passed was sent again");
+        assert_eq!(requests.len(), 2);
+        assert_eq!(request_json(&requests[0]), request_json(&requests[1]));
+        assert_eq!(request_json(&requests[0])["body"], body);
+    }
+
+    /// TIN-9228: an ack whose answer misses the deadline, or meets a 503, is
+    /// tried again with the same request. Acknowledging an acked message
+    /// answers `acked` again, so the repeat is safe.
+    #[test]
+    fn an_ack_that_misses_its_deadline_is_retried() {
+        let acked = r#"{"msg_id":"01J9ZQ3Y8T6V2W4X5Y6Z7A8B9C","state":"acked"}"#;
+        let (url, server) = stalling_broker(vec![None, Some(acked)]);
+        let lookup = lookup_of(&[
+            ("SWB_BROKER_URL", &url),
+            ("SWB_AGENT_ID", ME),
+            ("SWB_SEND_RETRY_SECONDS", "10"),
+        ]);
+        assert_eq!(ack_cmd(&lookup, ULID).unwrap()["state"], "acked");
+        let (requests, extra) = server.join().unwrap();
+        assert!(!extra);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(request_json(&requests[1]), json!({"me":ME,"msg_id":ULID}));
+        let (url, server) = mock(vec![
+            (
+                503,
+                "application/json",
+                r#"{"error":"store unavailable","code":"internal"}"#,
+            ),
+            (200, "application/json", acked),
+        ]);
+        let lookup = lookup_of(&[
+            ("SWB_BROKER_URL", &url),
+            ("SWB_AGENT_ID", ME),
+            ("SWB_SEND_RETRY_SECONDS", "10"),
+        ]);
+        assert_eq!(ack_cmd(&lookup, ULID).unwrap()["state"], "acked");
+        assert_eq!(server.join().unwrap().len(), 2);
     }
 
     /// The retry happens once: a second deadline is the caller's error, and

@@ -71,8 +71,12 @@ The labelled forms in ADR-0002 (`{from_harness,to_harness,transport}`,
 `{harness,host,state}`, `{to_harness}`) and
 `swb_session_last_seen_timestamp_seconds` are designed but **not emitted**.
 `GET /healthz` (v0.3.0) answers on both listeners and is a liveness check
-only. There is no readiness endpoint, no latency histogram, and no counter
-for acks or expiries.
+only. There is no readiness endpoint and no counter for expiries. From the
+next release (TIN-9221) the broker also counts operations by outcome,
+replayed sends, deliveries and acks, and keeps a store latency histogram,
+`swb_store_operation_seconds{op}`. Their names and labels are in
+[REFERENCE.md](../REFERENCE.md). The store histogram is not SLI 1: it times
+one store call, not the time from send to first fetch.
 
 ## SLI 1: delivery latency (p50, p99)
 

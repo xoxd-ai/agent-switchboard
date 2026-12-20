@@ -240,6 +240,24 @@ series. None carries an agent id.
 | `swb_send_limit_refill_per_minute` | gauge | `SWB_SEND_REFILL_PER_MINUTE` |
 | `swb_send_buckets` | gauge | sender buckets the broker holds, at most 4096 |
 
+From the next release (TIN-9221) it adds operation series. They live in
+broker memory and start at 0 when the broker starts. Each label value comes
+from a fixed list in `crates/swb-store/src/opmetrics.rs`: an operation name,
+an outcome code or a bucket bound. No label carries an agent id, a session
+id, a host, a ticket, a msg_id or any message text.
+
+| Series | Type | Meaning |
+| --- | --- | --- |
+| `swb_operations_total{op,outcome}` | counter | finished operations. `op` is one of the 12 operations. `outcome` is `ok` or an error code from the table above, so failures count by reason |
+| `swb_sends_total{result}` | counter | accepted sends: `created` is a new message, `replayed` is a retry of a stored `msg_id` |
+| `swb_deliveries_total` | counter | messages inbox reads returned, redeliveries included |
+| `swb_acks_total` | counter | successful acknowledgements |
+| `swb_store_operation_seconds{op}` | histogram | time one store call took, the store lock wait included. An inbox long-poll counts each read and not its wait. Bucket bounds run from 1 millisecond to 5 seconds, with 1.5 seconds, the client deadline, among them |
+
+Queue depth is `swb_mailbox_unacked` and live peers are
+`swb_sessions{state="live"}`. How to scrape them is in
+[Metrics for a self-hosted broker](#metrics-for-a-self-hosted-broker).
+
 The broker writes one JSON audit line to stdout for each successful
 `register`, new `send` and `ack`, for each message an `inbox` read returns
 (op `fetch`, with `delivery_count`), and for each recorded, renewed or
@@ -265,6 +283,46 @@ A register that a grace answered writes `op` `register_grace` instead of
 (v0.5.1, review H2 of #57). It has the keys of a `register` line, and
 neither line carries a token. So a log reader can tell a fetch of the
 current token from a register that minted one.
+
+## Metrics for a self-hosted broker
+
+The broker serves Prometheus text on its own listener,
+`SWB_METRICS_LISTEN`, which defaults to `0.0.0.0:9090`. The paths are
+`GET /metrics` and `GET /healthz`. That listener has no Host guard and no
+authentication, and it serves only counts. Keep it off any network that
+should not read those counts. Bind it to loopback or a private interface,
+for example `SWB_METRICS_LISTEN=127.0.0.1:9090`. In Kubernetes, leave the
+port out of any Service that reaches the tailnet or the internet.
+
+A Prometheus scrape job for one broker on the same host:
+
+```yaml
+scrape_configs:
+  - job_name: swb
+    scrape_interval: 30s
+    static_configs:
+      - targets: ["127.0.0.1:9090"]
+```
+
+In a cluster, scrape the pod address with a pod monitor or a static job,
+since the metrics port belongs on no Service. `swb doctor` with
+`SWB_METRICS_URL=http://127.0.0.1:9090` checks the endpoint.
+
+Queries a self-hoster may start from:
+
+| Question | PromQL |
+| --- | --- |
+| Sends a minute | `sum(rate(swb_sends_total{result="created"}[5m])) * 60` |
+| Retried sends the broker had already stored | `rate(swb_sends_total{result="replayed"}[5m])` |
+| Failures by reason | `sum by (op, outcome) (rate(swb_operations_total{outcome!="ok"}[5m]))` |
+| Messages waiting | `swb_mailbox_unacked` |
+| Live sessions | `swb_sessions{state="live"}` |
+| Store p99 per operation | `histogram_quantile(0.99, sum by (op, le) (rate(swb_store_operation_seconds_bucket[5m])))` |
+| Store calls slower than the client deadline | `sum by (op) (rate(swb_store_operation_seconds_count[5m])) - sum by (op) (rate(swb_store_operation_seconds_bucket{le="1.5"}[5m]))` |
+
+A store p99 near 1.5 seconds means clients start to see
+`broker deadline exceeded`. The client then tries the same `msg_id` again,
+and the replay shows in `swb_sends_total{result="replayed"}`.
 
 ## Claims
 

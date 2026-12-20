@@ -130,15 +130,41 @@ fn operation_via(
         && let Err(error) = refuse_mcp_bind(name, args)
     {
         println!("{}", bind_refusal_record(args, route));
+        store.observe_operation(name, error.code());
         return Err(error);
     }
+    let started = std::time::Instant::now();
     let result = operation_inner(store, name, args);
+    // TIN-9221: an inbox records each store read itself, so a long-poll's
+    // wait is not counted as store latency.
+    if name != "inbox" {
+        store.observe_store_latency(name, started.elapsed().as_secs_f64());
+    }
+    observe(store, name, &result);
     if let Err(error) = &result
         && let Some(line) = refusal_record(name, args, error, route)
     {
         println!("{line}");
     }
     result
+}
+
+/// The `/metrics` counters for one finished operation (TIN-9221): its
+/// outcome, and for an inbox read or an ack what it delivered or acked.
+/// Only fixed names and counts reach the store, never a field of `result`.
+fn observe(store: &Store, name: &str, result: &Result<Value, StoreError>) {
+    match result {
+        Ok(value) => {
+            store.observe_operation(name, "ok");
+            match name {
+                "inbox" => store
+                    .observe_deliveries(value["messages"].as_array().map_or(0, |m| m.len() as u64)),
+                "ack" => store.observe_ack(),
+                _ => {}
+            }
+        }
+        Err(error) => store.observe_operation(name, error.code()),
+    }
 }
 
 /// The message an MCP `register` with `bind: true` answers (TIN-7723).
@@ -279,6 +305,7 @@ fn perform(
         "send" => {
             let outcome = store.send_as(args, token)?;
             created = outcome.created;
+            store.observe_send(created);
             // A5 (TIN-7577): the result says whether anyone reads the
             // recipient's mail. The stored envelope stays unchanged.
             let mut envelope = outcome.envelope;
@@ -300,7 +327,10 @@ fn perform(
             loop {
                 // Each read checks the binding again, so a key bound during
                 // the wait is never read without its token (ADR-0003).
-                let batch = store.inbox_page(me, limit, after, token)?;
+                let read = std::time::Instant::now();
+                let batch = store.inbox_page(me, limit, after, token);
+                store.observe_store_latency("inbox", read.elapsed().as_secs_f64());
+                let batch = batch?;
                 if batch["messages"].as_array().is_some_and(|v| !v.is_empty())
                     || std::time::Instant::now() >= deadline
                 {
@@ -2337,7 +2367,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(metrics.status(), StatusCode::OK);
-        let body = to_bytes(metrics.into_body(), 4096).await.unwrap();
+        let body = to_bytes(metrics.into_body(), 1 << 20).await.unwrap();
         let text = String::from_utf8(body.to_vec()).unwrap();
         assert!(text.contains("swb_messages_total"), "{text}");
         assert!(
@@ -3617,5 +3647,70 @@ mod tests {
             assert!(text.contains(line), "{line:?} not in {text}");
         }
         assert!(!text.contains("codex:host-b"), "{text}");
+    }
+
+    /// TIN-9221: sends, replays, deliveries, acks and failures by reason
+    /// reach `/metrics`, with the store latency histogram, and no label
+    /// carries an agent id, a ticket, a msg_id or message text.
+    #[tokio::test]
+    async fn metrics_count_operations_without_message_or_session_text() {
+        let store = Arc::new(Store::memory().unwrap());
+        let me = "pi:host-c:2:reader-session";
+        operation(
+            &store,
+            "register",
+            &json!({"harness":"pi","host":"host-c","pid":2,"session_id":"reader-session","proc_start":"boot-1"}),
+        )
+        .unwrap();
+        let msg_id = "01J9ZQ3Y8T6V2W4X5Y6Z7A8B9C";
+        let send = json!({"from":"claude:host-c:1:writer-session","to":me,"ticket":"TIN-424242",
+            "body":"secret-sounding body text","msg_id":msg_id});
+        operation(&store, "send", &send).unwrap();
+        operation(&store, "send", &send).unwrap();
+        let mut conflict = send.clone();
+        conflict["body"] = json!("another body");
+        assert_eq!(
+            operation(&store, "send", &conflict).unwrap_err().kind,
+            ErrorKind::Conflict
+        );
+        operation(&store, "inbox", &json!({"me":me})).unwrap();
+        operation(&store, "ack", &json!({"me":me,"msg_id":msg_id})).unwrap();
+        let response = metrics_router(Arc::clone(&store))
+            .oneshot(guarded_request(
+                "GET",
+                "/metrics",
+                "",
+                &[("host", "localhost")],
+            ))
+            .await
+            .unwrap();
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        for line in [
+            "swb_sends_total{result=\"created\"} 1\n",
+            "swb_sends_total{result=\"replayed\"} 1\n",
+            "swb_deliveries_total 1\n",
+            "swb_acks_total 1\n",
+            "swb_operations_total{op=\"send\",outcome=\"ok\"} 2\n",
+            "swb_operations_total{op=\"send\",outcome=\"msg_id_conflict\"} 1\n",
+            "swb_operations_total{op=\"register\",outcome=\"ok\"} 1\n",
+            "swb_store_operation_seconds_count{op=\"send\"} 3\n",
+            "swb_store_operation_seconds_count{op=\"inbox\"} 1\n",
+            "swb_store_operation_seconds_bucket{op=\"ack\",le=\"+Inf\"} 1\n",
+            "swb_mailbox_unacked 0\n",
+            "swb_sessions{state=\"live\"} 1\n",
+        ] {
+            assert!(text.contains(line), "{line:?} not in {text}");
+        }
+        for leak in [
+            "reader-session",
+            "writer-session",
+            "host-c",
+            "TIN-424242",
+            msg_id,
+            "body text",
+        ] {
+            assert!(!text.contains(leak), "{leak:?} in {text}");
+        }
     }
 }
