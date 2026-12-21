@@ -1,0 +1,54 @@
+{
+	"$comment": "GloriousFlywheel action plan (ActionPlan/v5, TIN-8469). GF's head work runs every row for every pushed head on its own scheduler, with no runner, and posts one check run per row. The Bazel rows are the targets ci.yml's rust job runs; the nix rows are the flake checks behind its spec-dhall, spec-quickcheck and spec-liquid jobs. Rows share actions, so GF runs each shared action once and the other rows get the stored answer.",
+	"schema_version": 5,
+	"actions": {
+		"rust": {
+			"command": "test",
+			"targets": ["//:fmt", "//:clippy", "//:build", "//:unit_tests", "//:integration_tests"],
+			"capability": "rbe-linux-x86_64",
+			"result": {
+				"mode": "status-only"
+			}
+		},
+		"package": {
+			"command": "build",
+			"targets": ["//deploy:image", "//deploy:image.digest"],
+			"capability": "rbe-linux-x86_64",
+			"result": {
+				"mode": "status-only"
+			}
+		}
+	},
+	"nix_actions": {
+		"spec-dhall": {
+			"nix": {
+				"installable": ".#checks.x86_64-linux.spec-dhall",
+				"inputs": "locked-fixed-output"
+			},
+			"capability": "nix-build-linux-x86_64",
+			"result": {
+				"mode": "store-paths"
+			}
+		},
+		"spec-quickcheck": {
+			"nix": {
+				"installable": ".#checks.x86_64-linux.spec-quickcheck",
+				"inputs": "locked-fixed-output"
+			},
+			"capability": "nix-build-linux-x86_64",
+			"result": {
+				"mode": "store-paths"
+			}
+		},
+		"spec-liquid": {
+			"nix": {
+				"installable": ".#checks.x86_64-linux.spec-liquid",
+				"inputs": "locked-fixed-output"
+			},
+			"capability": "nix-build-linux-x86_64",
+			"result": {
+				"mode": "store-paths"
+			}
+		}
+	}
+}
